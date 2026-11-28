@@ -14,5 +14,5 @@ Changes in this fork since [Juranec/fh6-pascal-shadows-fix](https://github.com/J
 
 ### Changed
 
-- `d3d12_proxy.ini` lists every setting. Diagnostic tools are off (`Audit=0`, `Dred=0`, `DumpShaders=` empty, `SyncTiles=0`, `SerializeQueues=0`, `HideCaps=` empty); the crash workaround is on (`GlobalBarriers=3`, `BarrierPasses=ProceduralUseZPrepass`, `BarrierKinds=uav`).
+- `d3d12_proxy.ini` lists every setting. Diagnostic tools are off (`Audit=0`, `Dred=0`, `DumpShaders=` empty, `SyncTiles=0`, `SerializeQueues=0`, `HideCaps=` empty); the crash workaround is on (`GlobalBarriers=3`, `BarrierPasses=ProceduralUseZPrepass,RenderModelInstances`, `BarrierKinds=uav`).
 - The build needs Windows SDK 10.0.20348 or newer (`D3D12_FEATURE_DATA_D3D12_OPTIONS9`, used by the audit).

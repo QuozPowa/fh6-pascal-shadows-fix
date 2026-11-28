@@ -28,11 +28,11 @@ The included `d3d12_proxy.ini` is ready to use. Most players do not need to chan
 
 ### Crash workaround (experimental)
 
-On a GTX 1080 with driver 582.78, the game hangs the GPU on an ordinary draw, most often in the `ProceduralUseZPrepass` pass. Making the GPU finish its work and flush its caches after each draw of that pass has so far prevented the hang in testing. It is a test result on one machine, not an understood fix. The included settings are:
+On a GTX 1080 with driver 582.78, the game hangs the GPU on an ordinary draw, most often in the `ProceduralUseZPrepass` pass, then `RenderModelInstances`. Making the GPU finish its work and flush its caches after each draw of these passes is being tested: with `ProceduralUseZPrepass` alone, the game ran 77 minutes, then hung in `RenderModelInstances`, which was not covered. It is a test result on one machine, not an understood fix. The included settings are:
 
 ```ini
 GlobalBarriers=3
-BarrierPasses=ProceduralUseZPrepass
+BarrierPasses=ProceduralUseZPrepass,RenderModelInstances
 BarrierKinds=uav
 ```
 
