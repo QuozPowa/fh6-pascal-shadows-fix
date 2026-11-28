@@ -6,7 +6,7 @@ Build the proxy on Windows x64 with Visual Studio Build Tools and a Windows 10 o
 
 - Visual Studio Build Tools with the **Desktop development with C++** workload.
 - The MSVC x64 tools, MASM (`ml64.exe`), and `dumpbin.exe`.
-- A Windows SDK.
+- A Windows SDK, 10.0.20348 or newer (the audit mode uses `D3D12_FEATURE_DATA_D3D12_OPTIONS9`).
 - The DirectX Shader Compiler package. Download a release ZIP from the [DXC releases page](https://github.com/microsoft/DirectXShaderCompiler/releases) and extract it.
 
 ## Build the proxy

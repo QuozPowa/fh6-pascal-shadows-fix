@@ -1,0 +1,18 @@
+# Changelog
+
+Changes in this fork since [Juranec/fh6-pascal-shadows-fix](https://github.com/Juranec/fh6-pascal-shadows-fix) at commit `984f16c`.
+
+## Unreleased
+
+### Added
+
+- Crash workaround (experimental): `GlobalBarriers`, `BarrierPasses` and `BarrierKinds` add UAV and aliasing barriers on every resource, after draws or at pass boundaries, against GPU hangs (`DXGI_ERROR_DEVICE_HUNG`) seen on Pascal. The log gives the number of barriers added and the number per pass.
+- `Audit=1`: report of the GPU's capabilities, the optional features each shader needs, the pipelines the driver refused and the game's capability queries, written to `d3d12_proxy_audit.txt`.
+- `Dred=1`: crash report in `d3d12_proxy.log` when the GPU is lost, from Device Removed Extended Data (DRED): reason, unfinished GPU operations and game markers, bound pipeline and shader hashes, nearby draws and their buffers, page fault address, submissions, fence signals and waits, tile mappings.
+- `DumpShaders=`: saves the shaders with the listed hashes to `d3d12_proxy_dump`, whatever `Dump` and `Dred` are set to.
+- Experiments used to rule out causes: `SyncTiles`, `SerializeQueues`, `HideCaps`.
+
+### Changed
+
+- `d3d12_proxy.ini` lists every setting. Diagnostic tools are off (`Audit=0`, `Dred=0`, `DumpShaders=` empty, `SyncTiles=0`, `SerializeQueues=0`, `HideCaps=` empty); the crash workaround is on (`GlobalBarriers=3`, `BarrierPasses=ProceduralUseZPrepass`, `BarrierKinds=uav`).
+- The build needs Windows SDK 10.0.20348 or newer (`D3D12_FEATURE_DATA_D3D12_OPTIONS9`, used by the audit).

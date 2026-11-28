@@ -8,6 +8,10 @@ This is a community workaround, not official support. It only targets shaders th
 
 ![Comparison screenshot](screenshot.png)
 
+## About this fork
+
+This fork of [Juranec/fh6-pascal-shadows-fix](https://github.com/Juranec/fh6-pascal-shadows-fix) adds diagnostic tools and an experimental workaround for a second Pascal problem: the game losing the graphics card (`DXGI_ERROR_DEVICE_HUNG`) after a few minutes of play. The shadows fix itself is unchanged. All diagnostic tools are off in the included `d3d12_proxy.ini`; only the crash workaround is on. See [CHANGELOG.md](CHANGELOG.md) for the full list of changes.
+
 ## Install
 
 1. Download the latest release.
@@ -20,7 +24,36 @@ The proxy writes a log and a loaded marker beside itself. It stores patched shad
 
 ## Settings
 
-The included `d3d12_proxy.ini` is ready to use. Most players do not need to change it. To collect shader files for troubleshooting, change `Dump=0` to `Dump=1`; dumps are written to `d3d12_proxy_dump` beside the proxy.
+The included `d3d12_proxy.ini` is ready to use. Most players do not need to change it.
+
+### Crash workaround (experimental)
+
+On a GTX 1080 with driver 582.78, the game hangs the GPU on an ordinary draw, most often in the `ProceduralUseZPrepass` pass. Making the GPU finish its work and flush its caches after each draw of that pass has so far prevented the hang in testing. It is a test result on one machine, not an understood fix. The included settings are:
+
+```ini
+GlobalBarriers=3
+BarrierPasses=ProceduralUseZPrepass
+BarrierKinds=uav
+```
+
+If the game stutters too much, or if you do not have crashes, set `GlobalBarriers=0`.
+
+### Diagnostic tools
+
+To collect shader files for troubleshooting, change `Dump=0` to `Dump=1`; dumps are written to `d3d12_proxy_dump` beside the proxy.
+
+To find other features the game uses that the GPU lacks, set `Audit=1`, play for a while, then quit the game normally. The proxy writes `d3d12_proxy_audit.txt` beside itself. The report lists:
+
+- the GPU's capabilities;
+- the optional features each shader needs, marked `NO` when this GPU lacks them;
+- the pipelines the driver refused, with the shaders and features they need;
+- the capability queries the game made.
+
+The report is rewritten as it grows and stays small, tens of kilobytes at most. The main log only gets the capability line and the first 50 refused pipelines. Each new shader is examined once, which can add stutter while shaders compile, so set `Audit=0` again afterwards.
+
+To find out why the game loses the graphics card (a "graphics card crash"), set `Dred=1`. When the GPU is lost, the proxy writes to `d3d12_proxy.log` the reason Windows gives, the GPU operations each unfinished command list had reached with the nearest game marker, the pipeline bound at that point with the hashes of its shaders, the draws around the first unfinished one with their arguments, index and vertex buffers, and, on a page fault, the faulting address and the allocations around it. It also gives, for each unfinished list, when and on which queue the game submitted it, and the game's last calls on its command queues with their time: tile mappings (`UpdateTileMappings`, `CopyTileMappings`, used to stream textures into reserved resources) with the resource and the number of tiles mapped or unmapped, submissions, and fence signals and waits. These lines start with `DRED:`, about 150 at most, once per session. Recording this costs a little GPU performance, so set `Dred=0` again afterwards.
+
+To save particular shaders, for example those of the pipeline a DRED report names, list their hashes after `DumpShaders=`, separated by commas: `DumpShaders=87b584fed3c00a5b0af831eb1536573c,e7176ac95a32f5430127ce821e10f622`. Each one is written once to `d3d12_proxy_dump\<hash>.dxil` when the game creates a pipeline that uses it, whatever its stage, and the log gets a `DumpShaders: saved` line. This works whatever `Dump` and `Dred` are set to.
 
 ## If it does not work
 

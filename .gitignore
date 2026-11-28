@@ -15,3 +15,4 @@ d3d12_proxy.log
 d3d12_proxy_loaded.txt
 d3d12_proxy_dump/
 d3d12_proxy_replace/
+d3d12_proxy_audit.txt
