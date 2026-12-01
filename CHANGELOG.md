@@ -16,3 +16,7 @@ Changes in this fork since [Juranec/fh6-pascal-shadows-fix](https://github.com/J
 
 - `d3d12_proxy.ini` lists every setting. Diagnostic tools are off (`Audit=0`, `Dred=0`, `DumpShaders=` empty, `SyncTiles=0`, `SerializeQueues=0`, `HideCaps=` empty); the crash workaround is on (`GlobalBarriers=3`, `BarrierPasses=ProceduralUseZPrepass,RenderModelInstances`, `BarrierKinds=uav`).
 - The build needs Windows SDK 10.0.20348 or newer (`D3D12_FEATURE_DATA_D3D12_OPTIONS9`, used by the audit).
+
+### Fixed
+
+- Crash at startup with game version 6.498 when `GlobalBarriers` or `Dred` is on. The game copies command-list vtables after the proxy patches them; on a copy, hooks found no original function, so `Close` and `Reset` failed. They now call the original shared by the patched vtables, and the log reports it once (`OrigMap: copied vtable`).

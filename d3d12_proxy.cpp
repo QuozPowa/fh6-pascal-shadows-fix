@@ -129,15 +129,26 @@ static LONG CALLBACK CrashLogger(EXCEPTION_POINTERS* ep) {
 // ---------------------------------------------------------------------------------------------
 // Vtable patching with per-vtable originals
 // ---------------------------------------------------------------------------------------------
+// An object whose vtable is not in the map still reached the hook, so its vtable is a copy made
+// after the patch (seen with game 6.498). It then gets the original of the patched vtables,
+// provided they all share one; otherwise the call can only be dropped.
 struct OrigMap {
     struct E { void** vt; void* fn; } e[32];
     std::atomic<int> n{0};
+    mutable std::atomic<long long> copies{0}, dropped{0};
     void* Find(const void* obj) const {
         void** vt = *(void***)obj;
         int c = n.load(std::memory_order_acquire);
         for (int i = 0; i < c; i++)
             if (e[i].vt == vt) return e[i].fn;
-        return nullptr;
+        bool one = c > 0;
+        for (int i = 1; i < c; i++) one = one && e[i].fn == e[0].fn;
+        long long k = ++(one ? copies : dropped);
+        if (k == 1 || k % 1000000 == 0)
+            Log(one ? "OrigMap: copied vtable %p, original %p used (%lld calls)"
+                    : "OrigMap: unknown vtable %p, no single original %p, call dropped (%lld calls)",
+                (void*)vt, one ? e[0].fn : nullptr, k);
+        return one ? e[0].fn : nullptr;
     }
 };
 
