@@ -21,3 +21,4 @@ Changes in this fork since [Juranec/fh6-pascal-shadows-fix](https://github.com/J
 ### Fixed
 
 - Crash at startup with game version 6.498 when `GlobalBarriers` or `Dred` is on. The game copies command-list vtables after the proxy patches them; on a copy, hooks found no original function, so `Close` and `Reset` failed. They now call the original shared by the patched vtables, and the log reports it once (`OrigMap: copied vtable`).
+- No barrier added with game version 6.498: in those copies, the draw, dispatch, pipeline and input-assembler slots point straight into the driver, bypassing the hooks. When a hook is reached through a copy, the copy now gets the hooks too, and the driver functions are kept as its originals (`patched copied vtable` in the log). Originals are kept per vtable in a hash table instead of a 32-entry list.

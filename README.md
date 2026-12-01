@@ -36,7 +36,7 @@ BarrierPasses=ProceduralUseZPrepass,RenderModelInstances
 BarrierKinds=uav
 ```
 
-With these settings, the same machine has had no crash since November 28.
+With these settings, the same machine had no crash from November 28 until game update 6.498 on December 1. That update made the proxy add no barrier at all, until it was fixed the same day; check that `d3d12_proxy.log` shows `GlobalBarriers: … barriers added` once you are racing.
 
 To lower the cost in a pass, add `:N` after its name to put a barrier after every N-th draw of that pass instead of after each one, for example `RenderModelInstances:2`. The count carries over from one command list to the next, so short lists still get barriers. This is untested against the crash so far.
 

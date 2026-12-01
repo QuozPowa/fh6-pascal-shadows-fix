@@ -129,58 +129,101 @@ static LONG CALLBACK CrashLogger(EXCEPTION_POINTERS* ep) {
 // ---------------------------------------------------------------------------------------------
 // Vtable patching with per-vtable originals
 // ---------------------------------------------------------------------------------------------
-// An object whose vtable is not in the map still reached the hook, so its vtable is a copy made
-// after the patch (seen with game 6.498). It then gets the original of the patched vtables,
-// provided they all share one; otherwise the call can only be dropped.
+// The originals of one vtable slot, by vtable. Game 6.498 records into thousands of heap copies of
+// the command-list vtable, made after our patch: their draw slots point straight into the driver,
+// the others still hold our hooks. So the map is an open-addressing hash on the vtable address,
+// filled by Patch (the runtime's vtables) and PatchCopy (the copies). Entries are never removed: a
+// freed copy's address may come back as a new copy, which PatchCopy patches again and updates.
+// A vtable missing from the map is a copy holding our hook: it gets the runtime's original, if all
+// the vtables Patch saw share one, otherwise the call is dropped.
 struct OrigMap {
-    struct E { void** vt; void* fn; } e[32];
+    static const unsigned kCap = 16384;   // power of two
+    struct E { std::atomic<void**> vt; std::atomic<void*> fn; } e[kCap];   // maps are static: zeroed
     std::atomic<int> n{0};
+    void* runtimeFn = nullptr;            // the original Patch found, if all its vtables agree
+    bool runtimeSplit = false;            // the vtables Patch saw have different originals
     mutable std::atomic<long long> copies{0}, dropped{0};
+    static unsigned Home(void** vt) { return (unsigned)(((uintptr_t)vt >> 3) * 0x9E3779B97F4A7C15ull >> 40) & (kCap - 1); }
+    const E* Lookup(void** vt) const {
+        for (unsigned i = Home(vt), k = 0; k < kCap; i = (i + 1) & (kCap - 1), k++) {
+            void** v = e[i].vt.load(std::memory_order_acquire);
+            if (v == vt) return &e[i];
+            if (!v) return nullptr;
+        }
+        return nullptr;
+    }
+    // Under g_patchLock. False when the map is full.
+    bool Store(void** vt, void* fn) {
+        const E* f = Lookup(vt);
+        if (f) { const_cast<E*>(f)->fn.store(fn, std::memory_order_release); return true; }
+        if ((unsigned)n.load() >= kCap * 3 / 4) return false;
+        unsigned i = Home(vt);
+        while (e[i].vt.load(std::memory_order_relaxed)) i = (i + 1) & (kCap - 1);
+        e[i].fn.store(fn, std::memory_order_relaxed);
+        e[i].vt.store(vt, std::memory_order_release);   // publish the original before patching
+        n.fetch_add(1);
+        return true;
+    }
     void* Find(const void* obj) const {
         void** vt = *(void***)obj;
-        int c = n.load(std::memory_order_acquire);
-        for (int i = 0; i < c; i++)
-            if (e[i].vt == vt) return e[i].fn;
-        bool one = c > 0;
-        for (int i = 1; i < c; i++) one = one && e[i].fn == e[0].fn;
-        long long k = ++(one ? copies : dropped);
+        if (const E* f = Lookup(vt)) return f->fn.load(std::memory_order_acquire);
+        void* fn = runtimeSplit ? nullptr : runtimeFn;
+        long long k = ++(fn ? copies : dropped);
         if (k == 1 || k % 1000000 == 0)
-            Log(one ? "OrigMap: copied vtable %p, original %p used (%lld calls)"
-                    : "OrigMap: unknown vtable %p, no single original %p, call dropped (%lld calls)",
-                (void*)vt, one ? e[0].fn : nullptr, k);
-        return one ? e[0].fn : nullptr;
+            Log(fn ? "OrigMap: copied vtable %p, original %p used (%lld calls)"
+                   : "OrigMap: unknown vtable %p, no single original %p, call dropped (%lld calls)",
+                (void*)vt, fn, k);
+        return fn;
     }
 };
 
 static SRWLOCK g_patchLock = SRWLOCK_INIT;
 
 static bool Patch(void** vt, int idx, void* hook, OrigMap& m) {
-    for (int i = 0, c = m.n.load(std::memory_order_acquire); i < c; i++)
-        if (m.e[i].vt == vt) return true;          // fast path: already patched
+    if (m.Lookup(vt)) return true;   // fast path: already patched
     bool ok = true;
     AcquireSRWLockExclusive(&g_patchLock);
-    int c = m.n.load();
-    bool have = false;
-    for (int i = 0; i < c; i++)
-        if (m.e[i].vt == vt) have = true;
-    if (!have) {
-        if (c >= 32 || vt[idx] == hook) {
+    if (!m.Lookup(vt)) {
+        void* fn = vt[idx];
+        if (fn == hook || !m.Store(vt, fn)) {
             ok = false;
         } else {
-            m.e[c].vt = vt;
-            m.e[c].fn = vt[idx];
-            m.n.store(c + 1, std::memory_order_release);   // publish original before patching
+            if (!m.runtimeFn) m.runtimeFn = fn;
+            else if (m.runtimeFn != fn) m.runtimeSplit = true;
             DWORD old;
             VirtualProtect(&vt[idx], sizeof(void*), PAGE_READWRITE, &old);
             vt[idx] = hook;
             VirtualProtect(&vt[idx], sizeof(void*), old, &old);
             wchar_t mod[MAX_PATH + 40];
-            ModuleOf(m.e[c].fn, mod, MAX_PATH + 40);
-            Log("patched vtable %p slot %d, original %p [%ls]", (void*)vt, idx, m.e[c].fn, mod);
+            ModuleOf(fn, mod, MAX_PATH + 40);
+            Log("patched vtable %p slot %d, original %p [%ls]", (void*)vt, idx, fn, mod);
         }
     }
     ReleaseSRWLockExclusive(&g_patchLock);
     return ok;
+}
+
+// Patches one slot of a copied vtable (see OrigMap), whatever it holds unless it is our hook.
+static void PatchCopy(void** vt, int idx, void* hook, OrigMap& m) {
+    if (vt[idx] == hook) return;
+    AcquireSRWLockExclusive(&g_patchLock);
+    void* fn = vt[idx];
+    bool stored = fn != hook && m.Store(vt, fn);
+    if (stored) {
+        DWORD old;
+        VirtualProtect(&vt[idx], sizeof(void*), PAGE_READWRITE, &old);
+        vt[idx] = hook;
+        VirtualProtect(&vt[idx], sizeof(void*), old, &old);
+    }
+    ReleaseSRWLockExclusive(&g_patchLock);
+    static std::atomic<bool> logged[64], full[64];
+    if (stored && !logged[idx].exchange(true)) {
+        wchar_t mod[MAX_PATH + 40];
+        ModuleOf(fn, mod, MAX_PATH + 40);
+        Log("patched copied vtable %p slot %d, original %p [%ls]", (void*)vt, idx, fn, mod);
+    }
+    if (!stored && fn != hook && !full[idx].exchange(true))
+        Log("PatchCopy: map full for slot %d, copied vtable %p left as is", idx, (void*)vt);
 }
 
 // vtable slots (from d3d12.h interface order)
@@ -1298,6 +1341,7 @@ static void LogPassBarriers() {
 }
 
 static void PassBegin(ID3D12GraphicsCommandList* cl, int pass);   // after the draw records
+static void HookCopiedVtable(ID3D12GraphicsCommandList* cl);
 static void PassEnd(ID3D12GraphicsCommandList* cl);
 static int BarrierPassIn(ID3D12GraphicsCommandList* cl);
 static std::atomic<long long> g_passesMatched{0};
@@ -1312,6 +1356,7 @@ static void STDMETHODCALLTYPE Hook_ClSetMarker(ID3D12GraphicsCommandList* self, 
 static void STDMETHODCALLTYPE Hook_ClBeginEvent(ID3D12GraphicsCommandList* self, UINT m, const void* d, UINT n) {
     static std::atomic<int> seen{0};
     NoteGameEvent("BeginEvent", m, d, n, seen);
+    HookCopiedVtable(self);
     PFN_ClEvent o = (PFN_ClEvent)g_mClBeginEvent.Find(self);
     if (g_cfg.globalBarriers == 2 && !t_ownEvent) GlobalBarrier(self);
     if (g_cfg.globalBarriers == 3 && !t_ownEvent) {
@@ -1534,6 +1579,7 @@ static HRESULT STDMETHODCALLTYPE Hook_ClClose(ID3D12GraphicsCommandList* self) {
 using PFN_ClReset = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
 static HRESULT STDMETHODCALLTYPE Hook_ClReset(ID3D12GraphicsCommandList* self, ID3D12CommandAllocator* a,
                                               ID3D12PipelineState* pso) {
+    HookCopiedVtable(self);
     PFN_ClReset o = (PFN_ClReset)g_mClReset.Find(self);
     if (!o) return E_FAIL;
     HRESULT hr = o(self, a, pso);
@@ -1552,6 +1598,31 @@ static HRESULT STDMETHODCALLTYPE Hook_ClReset(ID3D12GraphicsCommandList* self, I
 }
 
 // The runtime's command lists share one implementation: patch the vtable of a list of our own.
+// Game 6.498 records into copies of the command-list vtable (see OrigMap). When one of our hooks is
+// reached through a copy, the copy gets our hooks too. The draw slot goes last: once it holds our
+// hook, the copy counts as done.
+static void HookCopiedVtable(ID3D12GraphicsCommandList* cl) {
+    void** vt = *(void***)cl;
+    if (vt[kCl_DrawInstanced] == (void*)Hook_ClDraw) return;   // the class vtable, or a copy done already
+    PatchCopy(vt, kCl_Reset, (void*)Hook_ClReset, g_mClReset);
+    PatchCopy(vt, kCl_SetPipelineState, (void*)Hook_ClSetPSO, g_mClSetPSO);
+    PatchCopy(vt, kCl_SetMarker, (void*)Hook_ClSetMarker, g_mClSetMarker);
+    PatchCopy(vt, kCl_Close, (void*)Hook_ClClose, g_mClClose);
+    PatchCopy(vt, kCl_DrawIndexedInstanced, (void*)Hook_ClDrawIndexed, g_mClDrawIndexed);
+    PatchCopy(vt, kCl_IASetPrimitiveTopology, (void*)Hook_ClTopo, g_mClTopo);
+    PatchCopy(vt, kCl_IASetIndexBuffer, (void*)Hook_ClIB, g_mClIB);
+    PatchCopy(vt, kCl_IASetVertexBuffers, (void*)Hook_ClVB, g_mClVB);
+    PatchCopy(vt, kCl_BeginEvent, (void*)Hook_ClBeginEvent, g_mClBeginEvent);
+    if (g_cfg.globalBarriers) {
+        PatchCopy(vt, kCl_EndEvent, (void*)Hook_ClEndEvent, g_mClEndEvent);
+        PatchCopy(vt, kCl_Dispatch, (void*)Hook_ClDispatch, g_mClDispatch);
+    }
+    PatchCopy(vt, kCl_DrawInstanced, (void*)Hook_ClDraw, g_mClDraw);
+    static std::atomic<long long> copies{0};
+    long long k = ++copies;
+    if (k == 1 || k % 1000 == 0) Log("HookCopiedVtable: %lld copies hooked, %d distinct (last %p)", k, g_mClDraw.n.load() - 1, (void*)vt);
+}
+
 static void InstallCommandListHooks(ID3D12Device* dev) {
     ComPtr<ID3D12CommandAllocator> a;
     ComPtr<ID3D12GraphicsCommandList> cl;
