@@ -58,7 +58,6 @@ static struct Config {
     int syncTiles = 0;         // experiment: tile mappings never overlap GPU work of other queues (1 = GPU waits, 2 = CPU waits)
     int serializeQueues = 0;   // experiment: no two command queues run at the same time (CPU waits); overrides syncTiles
     int hideCaps = 0;          // experiment: kHide* bits, capabilities reported to the game as missing
-    int globalBarriers = 0;    // experiment: global barriers after every draw (1), at every pass boundary (2), or after every draw in BarrierPasses (3)
 } g_cfg;
 
 static void Log(const char* fmt, ...) {
@@ -134,14 +133,23 @@ static LONG CALLBACK CrashLogger(EXCEPTION_POINTERS* ep) {
 // the others still hold our hooks. So the map is an open-addressing hash on the vtable address,
 // filled by Patch (the runtime's vtables) and PatchCopy (the copies). Entries are never removed: a
 // freed copy's address may come back as a new copy, which PatchCopy patches again and updates.
-// A vtable missing from the map is a copy holding our hook: it gets the runtime's original, if all
-// the vtables Patch saw share one, otherwise the call is dropped.
+// Direct and compute lists may be different runtime classes, so command-list originals are also kept
+// per list type (as in Juranec's crash-fix-test branch). A vtable missing from the map is a copy
+// holding our hook: it gets the original of its list type (command lists) or the one original all
+// the vtables Patch saw share (other objects). Failing that, whatever the slot holds is called if it
+// is not our hook (as in that branch); only then is the call dropped.
 struct OrigMap {
     static const unsigned kCap = 16384;   // power of two
     struct E { std::atomic<void**> vt; std::atomic<void*> fn; } e[kCap];   // maps are static: zeroed
     std::atomic<int> n{0};
     void* runtimeFn = nullptr;            // the original Patch found, if all its vtables agree
     bool runtimeSplit = false;            // the vtables Patch saw have different originals
+    bool lists = false;                   // a command-list slot: originals per list type below
+    void* typeFn[5] = {};                 // per D3D12_COMMAND_LIST_TYPE: the class's original
+    bool typeSplit[5] = {};               // that type met two different originals
+    int slot = 0;                         // the slot and our hook in it, set by the first Patch
+    void* hook = nullptr;
+    void* TypeOrig(int t) const { return t >= 0 && t < 5 && !typeSplit[t] ? typeFn[t] : nullptr; }
     mutable std::atomic<long long> copies{0}, dropped{0};
     static unsigned Home(void** vt) { return (unsigned)(((uintptr_t)vt >> 3) * 0x9E3779B97F4A7C15ull >> 40) & (kCap - 1); }
     const E* Lookup(void** vt) const {
@@ -167,7 +175,8 @@ struct OrigMap {
     void* Find(const void* obj) const {
         void** vt = *(void***)obj;
         if (const E* f = Lookup(vt)) return f->fn.load(std::memory_order_acquire);
-        void* fn = runtimeSplit ? nullptr : runtimeFn;
+        void* fn = lists ? TypeOrig((int)((ID3D12CommandList*)obj)->GetType()) : runtimeSplit ? nullptr : runtimeFn;
+        if (!fn && hook && vt[slot] != hook) fn = vt[slot];
         long long k = ++(fn ? copies : dropped);
         if (k == 1 || k % 1000000 == 0)
             Log(fn ? "OrigMap: copied vtable %p, original %p used (%lld calls)"
@@ -179,17 +188,30 @@ struct OrigMap {
 
 static SRWLOCK g_patchLock = SRWLOCK_INIT;
 
-static bool Patch(void** vt, int idx, void* hook, OrigMap& m) {
-    if (m.Lookup(vt)) return true;   // fast path: already patched
+// Under g_patchLock: the original of a command-list class of this type.
+static void NoteTypeOrig(OrigMap& m, int type, void* fn) {
+    if (type < 0 || type >= 5 || !fn) return;
+    m.lists = true;
+    if (!m.typeFn[type]) m.typeFn[type] = fn;
+    else if (m.typeFn[type] != fn) m.typeSplit[type] = true;
+}
+
+// type: the D3D12_COMMAND_LIST_TYPE of a command-list class vtable, -1 for other objects.
+static bool Patch(void** vt, int idx, void* hook, OrigMap& m, int type = -1) {
+    if (type < 0 && m.Lookup(vt)) return true;   // fast path: already patched
     bool ok = true;
     AcquireSRWLockExclusive(&g_patchLock);
-    if (!m.Lookup(vt)) {
+    if (const OrigMap::E* f = m.Lookup(vt)) {
+        NoteTypeOrig(m, type, f->fn.load());       // two list types sharing one class
+    } else {
         void* fn = vt[idx];
         if (fn == hook || !m.Store(vt, fn)) {
             ok = false;
         } else {
             if (!m.runtimeFn) m.runtimeFn = fn;
             else if (m.runtimeFn != fn) m.runtimeSplit = true;
+            NoteTypeOrig(m, type, fn);
+            if (!m.hook) { m.slot = idx; m.hook = hook; }
             DWORD old;
             VirtualProtect(&vt[idx], sizeof(void*), PAGE_READWRITE, &old);
             vt[idx] = hook;
@@ -203,9 +225,17 @@ static bool Patch(void** vt, int idx, void* hook, OrigMap& m) {
     return ok;
 }
 
-// Patches one slot of a copied vtable (see OrigMap), whatever it holds unless it is our hook.
-static void PatchCopy(void** vt, int idx, void* hook, OrigMap& m) {
-    if (vt[idx] == hook) return;
+// Patches one slot of a copied vtable (see OrigMap), whatever it holds unless it is our hook. A slot
+// already holding our hook gets the original of its list type's class, so Find needs no fallback.
+static void PatchCopy(void** vt, int idx, void* hook, OrigMap& m, int type) {
+    if (vt[idx] == hook) {
+        if (m.Lookup(vt)) return;
+        AcquireSRWLockExclusive(&g_patchLock);
+        void* fn = m.TypeOrig(type);
+        if (fn && !m.Lookup(vt)) m.Store(vt, fn);
+        ReleaseSRWLockExclusive(&g_patchLock);
+        return;
+    }
     AcquireSRWLockExclusive(&g_patchLock);
     void* fn = vt[idx];
     bool stored = fn != hook && m.Store(vt, fn);
@@ -1241,49 +1271,30 @@ static void NoteGameEvent(const char* what, UINT metadata, const void* data, UIN
         data && n && IsReadable(data, n) ? Hex(data, n).c_str() : "-");
 }
 
-// GlobalBarriers (experiment): a UAV barrier and an aliasing barrier, both on no resource, so on
-// every resource. The driver must finish the shader work in flight and flush the GPU caches before
-// going on. 1 = after every draw and dispatch, 2 = at every pass boundary (the game's BeginEvent and
-// EndEvent), 3 = after every draw and dispatch inside the passes named in BarrierPasses. Bundles and
-// copy lists take no barrier.
-// BarrierKinds=uav,aliasing: the barriers each GlobalBarrier adds (both by default).
-static const int kBarrierUav = 1, kBarrierAliasing = 2;
-static int g_barrierKinds = kBarrierUav | kBarrierAliasing;
-static const int kMaxBarrierPasses = 16;
-static std::atomic<long long> g_barriersAdded{0};
-static std::atomic<long long> g_passBarriers[kMaxBarrierPasses];   // GlobalBarriers=3: per BarrierPasses name
-static void LogPassBarriers();
-static void GlobalBarrier(ID3D12GraphicsCommandList* cl, int pass = -1) {
-    D3D12_COMMAND_LIST_TYPE t = cl->GetType();
-    if (t != D3D12_COMMAND_LIST_TYPE_DIRECT && t != D3D12_COMMAND_LIST_TYPE_COMPUTE) return;
-    D3D12_RESOURCE_BARRIER b[2] = {};
-    UINT k = 0;
-    if (g_barrierKinds & kBarrierUav) {
-        b[k].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        b[k++].UAV.pResource = nullptr;
-    }
-    if (g_barrierKinds & kBarrierAliasing) {
-        b[k].Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-        b[k].Aliasing.pResourceBefore = nullptr;
-        b[k++].Aliasing.pResourceAfter = nullptr;
-    }
-    if (!k) return;
-    cl->ResourceBarrier(k, b);
-    if (pass >= 0) g_passBarriers[pass].fetch_add(1, std::memory_order_relaxed);
-    long long n = ++g_barriersAdded;
-    if (n == 1 || n % 1000000 == 0) {
-        Log("GlobalBarriers: %lld barriers added", n);
-        if (pass >= 0 || g_cfg.globalBarriers == 3) LogPassBarriers();
-    }
-}
-
-// BarrierPasses=<name>,<name>:<n>: the passes GlobalBarriers=3 applies to. A pass matches when the
-// name of one of the game's open events contains one of these names. An optional :<n> after a name
-// puts a barrier after every n-th draw or dispatch of that pass instead of after each one; the count
-// goes on from one recording of a command list to the next, so short passes still get barriers.
-static std::vector<std::wstring> g_barrierPasses;   // filled at init, read-only afterwards
-static int g_barrierEvery[kMaxBarrierPasses];        // per name: a barrier every n draws (1 = each)
-static void ParseBarrierPasses(const wchar_t* s) {
+// Barrier injection, in the [Flight] section with the names of Juranec's crash-fix-test branch,
+// against the GPU hangs (DXGI_ERROR_DEVICE_HUNG) seen on Pascal. A barrier on no resource makes the
+// driver finish the shader work in flight and flush the GPU caches.
+// InjectBarriers (bitmask, 0 = off): 1 after Dispatch, 2 after ExecuteIndirect, 4 after draws,
+//   8 at scope boundaries (before the game's BeginEvent, after its EndEvent), 16 before Close.
+//   Unlike that branch, 1, 2 and 4 put the barrier after the operation, as tested against the hang.
+// InjectScopes=<name>,<name>:<n>: only while one of the list's open events (PIX scopes) contains
+//   one of these names; empty = everywhere. An optional :<n> puts a barrier after every n-th
+//   operation of that scope instead of each one; the count goes on from one recording of a list to
+//   the next, so lists shorter than n still get barriers.
+// InjectMode: 1 legacy UAV barrier, 2 enhanced global barrier (sync all, UAV access), 3 both. Without
+//   enhanced barrier support, mode 2 falls back to 1.
+// No barrier inside a render pass (D3D12 forbids it), on bundles or on copy lists.
+static const int kInjDispatch = 1, kInjIndirect = 2, kInjDraw = 4, kInjScopes = 8, kInjClose = 16;
+static struct InjCfg { int mask; int mode; } g_inj;   // read at init
+static bool g_enhOk = false;                          // the device supports enhanced barriers
+static const int kMaxScopes = 16;
+static const int kAnyScope = -2;                      // ScopeIn: no InjectScopes, so everywhere
+static std::vector<std::wstring> g_scopes;            // filled at init, read-only afterwards
+static int g_scopeEvery[kMaxScopes];                  // per scope: a barrier every n operations (1 = each)
+static std::atomic<long long> g_scopeBarriers[kMaxScopes];
+static std::atomic<long long> g_barriersAdded{0}, g_skipRp{0};
+static std::atomic<long long> g_eiSeen{0}, g_eiInScope{0}, g_rpSeen{0}, g_rpInScope{0};
+static void ParseScopes(const wchar_t* s) {
     std::wstring cur;
     for (const wchar_t* c = s;; c++) {
         if (*c && *c != L',') { cur += *c; continue; }
@@ -1294,9 +1305,9 @@ static void ParseBarrierPasses(const wchar_t* s) {
             cur.resize(colon);
         }
         size_t a = cur.find_first_not_of(L' '), b = cur.find_last_not_of(L' ');
-        if (a != std::wstring::npos && g_barrierPasses.size() < kMaxBarrierPasses) {
-            g_barrierEvery[g_barrierPasses.size()] = every;
-            g_barrierPasses.push_back(cur.substr(a, b - a + 1));
+        if (a != std::wstring::npos && g_scopes.size() < kMaxScopes) {
+            g_scopeEvery[g_scopes.size()] = every;
+            g_scopes.push_back(cur.substr(a, b - a + 1));
         }
         cur.clear();
         if (!*c) break;
@@ -1322,29 +1333,33 @@ static std::wstring EventName(UINT metadata, const void* data, UINT size) {
     return w;
 }
 
-// The index of the first BarrierPasses name this event name contains, or -1.
-static int BarrierPassOf(const std::wstring& name) {
-    for (size_t i = 0; i < g_barrierPasses.size(); i++)
-        if (name.find(g_barrierPasses[i]) != std::wstring::npos) return (int)i;
+// The index of the first InjectScopes name this event name contains, or -1.
+static int ScopeOf(const std::wstring& name) {
+    for (size_t i = 0; i < g_scopes.size(); i++)
+        if (name.find(g_scopes[i]) != std::wstring::npos) return (int)i;
     return -1;
 }
 
-static void LogPassBarriers() {
+static void LogInject() {
     std::string s;
-    for (size_t i = 0; i < g_barrierPasses.size(); i++) {
+    for (size_t i = 0; i < g_scopes.size(); i++) {
         char b[200];
-        snprintf(b, sizeof b, "%s%ls (every %d) %lld", i ? ", " : "", g_barrierPasses[i].c_str(), g_barrierEvery[i],
-                 g_passBarriers[i].load());
+        snprintf(b, sizeof b, "%s%ls (every %d) %lld", i ? ", " : "", g_scopes[i].c_str(), g_scopeEvery[i],
+                 g_scopeBarriers[i].load());
         s += b;
     }
-    Log("BarrierPasses: barriers per pass: %s", s.c_str());
+    if (!s.empty()) Log("InjectScopes: barriers per scope: %s", s.c_str());
+    Log("Inject: ExecuteIndirect %lld (%lld in scopes), render passes %lld (%lld in scopes), barriers skipped in render passes %lld",
+        g_eiSeen.load(), g_eiInScope.load(), g_rpSeen.load(), g_rpInScope.load(), g_skipRp.load());
 }
 
-static void PassBegin(ID3D12GraphicsCommandList* cl, int pass);   // after the draw records
+static void ScopeBegin(ID3D12GraphicsCommandList* cl, int scope);   // after the draw records
+static void ScopeEnd(ID3D12GraphicsCommandList* cl);
+static int ScopeIn(ID3D12GraphicsCommandList* cl);
+static int ClosingScope(ID3D12GraphicsCommandList* cl);
+static void InjectBarrier(ID3D12GraphicsCommandList* cl, int scope);
 static void HookCopiedVtable(ID3D12GraphicsCommandList* cl);
-static void PassEnd(ID3D12GraphicsCommandList* cl);
-static int BarrierPassIn(ID3D12GraphicsCommandList* cl);
-static std::atomic<long long> g_passesMatched{0};
+static std::atomic<long long> g_scopesMatched{0};
 
 using PFN_ClEvent = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const void*, UINT);
 static void STDMETHODCALLTYPE Hook_ClSetMarker(ID3D12GraphicsCommandList* self, UINT m, const void* d, UINT n) {
@@ -1358,14 +1373,18 @@ static void STDMETHODCALLTYPE Hook_ClBeginEvent(ID3D12GraphicsCommandList* self,
     NoteGameEvent("BeginEvent", m, d, n, seen);
     HookCopiedVtable(self);
     PFN_ClEvent o = (PFN_ClEvent)g_mClBeginEvent.Find(self);
-    if (g_cfg.globalBarriers == 2 && !t_ownEvent) GlobalBarrier(self);
-    if (g_cfg.globalBarriers == 3 && !t_ownEvent) {
-        int pass = BarrierPassOf(EventName(m, d, n));
-        if (pass >= 0) {
-            long long k = ++g_passesMatched;
-            if (k == 1 || k % 100000 == 0) Log("BarrierPasses: %lld passes matched", k);
+    if (g_inj.mask && !t_ownEvent) {
+        int scope = -1;
+        if (!g_scopes.empty()) {
+            scope = ScopeOf(EventName(m, d, n));
+            if (scope >= 0) {
+                long long k = ++g_scopesMatched;
+                if (k == 1 || k % 100000 == 0) Log("InjectScopes: %lld scopes matched", k);
+            }
+            ScopeBegin(self, scope);
         }
-        PassBegin(self, pass);
+        if ((g_inj.mask & kInjScopes) && (g_scopes.empty() || scope >= 0))
+            InjectBarrier(self, g_scopes.empty() ? kAnyScope : scope);
     }
     if (o) o(self, m, d, n);
 }
@@ -1376,8 +1395,12 @@ using PFN_ClEndEvent = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*);
 static void STDMETHODCALLTYPE Hook_ClEndEvent(ID3D12GraphicsCommandList* self) {
     PFN_ClEndEvent o = (PFN_ClEndEvent)g_mClEndEvent.Find(self);
     if (o) o(self);
-    if (g_cfg.globalBarriers == 2 && !t_ownEvent) GlobalBarrier(self);
-    if (g_cfg.globalBarriers == 3 && !t_ownEvent) PassEnd(self);
+    if (!g_inj.mask || t_ownEvent) return;
+    if (g_inj.mask & kInjScopes) {
+        int scope = g_scopes.empty() ? kAnyScope : ClosingScope(self);
+        if (scope != -1) InjectBarrier(self, scope);
+    }
+    if (!g_scopes.empty()) ScopeEnd(self);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1406,9 +1429,12 @@ struct ClRec {
     uint16_t topo = 0;
     std::vector<DrawRec> draws;                    // the recording in progress
     std::vector<DrawRec> closed[kKeptRecordings];  // the last closed ones, newest first
-    std::vector<int8_t> events;                    // GlobalBarriers=3: the game's open events, BarrierPasses index or -1
-    int inPass = 0;                                // how many of them are in BarrierPasses
-    int sinceBarrier[kMaxBarrierPasses] = {};      // draws since the last barrier, per BarrierPasses name; kept across Reset
+    std::vector<int8_t> events;                    // InjectScopes: the game's open events, scope index or -1
+    int inScope = 0;                               // how many of them are InjectScopes
+    int sinceBarrier[kMaxScopes] = {};             // operations since the last barrier, per scope; kept across Reset
+    bool inRp = false;                             // between BeginRenderPass and EndRenderPass
+    bool cl7Known = false;                         // InjectMode 2: cl7 looked up
+    ID3D12GraphicsCommandList7* cl7 = nullptr;     // the same object, if it has the interface (not AddRef'd)
 };
 static SRWLOCK g_clLock = SRWLOCK_INIT;
 static std::unordered_map<const void*, ClRec*> g_clRecs;   // never freed: command lists are few and long-lived
@@ -1433,36 +1459,84 @@ static ClRec* RecOf(const void* cl) {
     return r;
 }
 
-static void PassBegin(ID3D12GraphicsCommandList* cl, int pass) {
+static void ScopeBegin(ID3D12GraphicsCommandList* cl, int scope) {
     ClRec* r = RecOf(cl);
-    r->events.push_back((int8_t)pass);
-    r->inPass += pass >= 0;
+    r->events.push_back((int8_t)scope);
+    r->inScope += scope >= 0;
 }
-static void PassEnd(ID3D12GraphicsCommandList* cl) {
+static void ScopeEnd(ID3D12GraphicsCommandList* cl) {
     ClRec* r = RecOf(cl);
     if (r->events.empty()) return;   // an event begun in another list
-    r->inPass -= r->events.back() >= 0;
+    r->inScope -= r->events.back() >= 0;
     r->events.pop_back();
 }
-// The innermost open BarrierPasses event of this list, or -1.
-static int BarrierPassIn(ID3D12GraphicsCommandList* cl) {
+// The scope the game's EndEvent is about to close, or -1.
+static int ClosingScope(ID3D12GraphicsCommandList* cl) {
     ClRec* r = RecOf(cl);
-    if (!r->inPass) return -1;
+    return r->events.empty() ? -1 : r->events.back();
+}
+// The innermost open InjectScopes event of this list, -1 if none, kAnyScope without InjectScopes.
+static int ScopeIn(ID3D12GraphicsCommandList* cl) {
+    if (g_scopes.empty()) return kAnyScope;
+    ClRec* r = RecOf(cl);
+    if (!r->inScope) return -1;
     for (auto it = r->events.rbegin(); it != r->events.rend(); ++it)
         if (*it >= 0) return *it;
     return -1;
 }
-// After a draw or dispatch: the barrier GlobalBarriers=1 or 3 asks for.
-static void BarrierAfterDraw(ID3D12GraphicsCommandList* cl) {
-    if (g_cfg.globalBarriers == 1) GlobalBarrier(cl);
-    else if (g_cfg.globalBarriers == 3) {
-        int pass = BarrierPassIn(cl);
-        if (pass < 0) return;
-        int& since = RecOf(cl)->sinceBarrier[pass];
-        if (++since < g_barrierEvery[pass]) return;
-        since = 0;
-        GlobalBarrier(cl, pass);
+
+static void InjectBarrier(ID3D12GraphicsCommandList* cl, int scope) {
+    D3D12_COMMAND_LIST_TYPE t = cl->GetType();
+    if (t != D3D12_COMMAND_LIST_TYPE_DIRECT && t != D3D12_COMMAND_LIST_TYPE_COMPUTE) return;
+    ClRec* r = RecOf(cl);
+    if (r->inRp) {
+        long long k = ++g_skipRp;
+        if (k == 1 || k % 100000 == 0) Log("Inject: %lld barriers skipped inside render passes", k);
+        return;
     }
+    bool enh = (g_inj.mode & 2) && g_enhOk;
+    if (enh && !r->cl7Known) {
+        ID3D12GraphicsCommandList7* p = nullptr;
+        if (SUCCEEDED(cl->QueryInterface(IID_PPV_ARGS(&p))) && p) {
+            r->cl7 = p;
+            p->Release();   // same object as cl, which the game keeps alive
+        }
+        r->cl7Known = true;
+    }
+    if ((g_inj.mode & 1) || !enh || !r->cl7) {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        b.UAV.pResource = nullptr;
+        cl->ResourceBarrier(1, &b);
+    }
+    if (enh && r->cl7) {
+        D3D12_GLOBAL_BARRIER g = {D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                  D3D12_BARRIER_ACCESS_UNORDERED_ACCESS};
+        D3D12_BARRIER_GROUP grp = {};
+        grp.Type = D3D12_BARRIER_TYPE_GLOBAL;
+        grp.NumBarriers = 1;
+        grp.pGlobalBarriers = &g;
+        r->cl7->Barrier(1, &grp);
+    }
+    if (scope >= 0) g_scopeBarriers[scope].fetch_add(1, std::memory_order_relaxed);
+    long long n = ++g_barriersAdded;
+    if (n == 1 || n % 1000000 == 0) {
+        Log("Inject: %lld barriers added", n);
+        LogInject();
+    }
+}
+
+// After a dispatch, ExecuteIndirect or draw: the barrier InjectBarriers asks for, if in a scope.
+static void BarrierAfter(ID3D12GraphicsCommandList* cl, int bit) {
+    if (!(g_inj.mask & bit)) return;
+    int scope = ScopeIn(cl);
+    if (scope == -1) return;
+    if (scope >= 0) {
+        int& since = RecOf(cl)->sinceBarrier[scope];
+        if (++since < g_scopeEvery[scope]) return;
+        since = 0;
+    }
+    InjectBarrier(cl, scope);
 }
 
 static void AddDraw(const void* cl, bool indexed, UINT count, UINT inst, UINT start, INT base, UINT startInst) {
@@ -1501,7 +1575,7 @@ static void STDMETHODCALLTYPE Hook_ClDraw(ID3D12GraphicsCommandList* self, UINT 
     if (!o) return;
     AddDraw(self, false, count, inst, start, 0, startInst);
     o(self, count, inst, start, startInst);
-    BarrierAfterDraw(self);
+    BarrierAfter(self, kInjDraw);
 }
 
 using PFN_ClDrawIndexed = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, INT, UINT);
@@ -1511,7 +1585,7 @@ static void STDMETHODCALLTYPE Hook_ClDrawIndexed(ID3D12GraphicsCommandList* self
     if (!o) return;
     AddDraw(self, true, count, inst, start, base, startInst);
     o(self, count, inst, start, base, startInst);
-    BarrierAfterDraw(self);
+    BarrierAfter(self, kInjDraw);
 }
 
 static const int kCl_Dispatch = 14;   // ID3D12GraphicsCommandList
@@ -1521,7 +1595,51 @@ static void STDMETHODCALLTYPE Hook_ClDispatch(ID3D12GraphicsCommandList* self, U
     PFN_ClDispatch o = (PFN_ClDispatch)g_mClDispatch.Find(self);
     if (!o) return;
     o(self, x, y, z);
-    BarrierAfterDraw(self);
+    BarrierAfter(self, kInjDispatch);
+}
+
+static const int kCl_ExecuteIndirect = 59;   // ID3D12GraphicsCommandList
+static const int kCl_BeginRenderPass = 68;   // ID3D12GraphicsCommandList4
+static const int kCl_EndRenderPass = 69;
+static OrigMap g_mClEI, g_mClBeginRp, g_mClEndRp;
+using PFN_ClEI = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandSignature*, UINT, ID3D12Resource*,
+                                          UINT64, ID3D12Resource*, UINT64);
+static void STDMETHODCALLTYPE Hook_ClEI(ID3D12GraphicsCommandList* self, ID3D12CommandSignature* sig, UINT max,
+                                        ID3D12Resource* args, UINT64 argOff, ID3D12Resource* count, UINT64 countOff) {
+    PFN_ClEI o = (PFN_ClEI)g_mClEI.Find(self);
+    if (!o) return;
+    o(self, sig, max, args, argOff, count, countOff);
+    ++g_eiSeen;
+    if (ScopeIn(self) != -1) ++g_eiInScope;
+    BarrierAfter(self, kInjIndirect);
+}
+using PFN_ClBeginRp = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList4*, UINT, const D3D12_RENDER_PASS_RENDER_TARGET_DESC*,
+                                               const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC*, D3D12_RENDER_PASS_FLAGS);
+static void STDMETHODCALLTYPE Hook_ClBeginRp(ID3D12GraphicsCommandList4* self, UINT n,
+                                             const D3D12_RENDER_PASS_RENDER_TARGET_DESC* rt,
+                                             const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* ds, D3D12_RENDER_PASS_FLAGS f) {
+    PFN_ClBeginRp o = (PFN_ClBeginRp)g_mClBeginRp.Find(self);
+    if (!o) return;
+    o(self, n, rt, ds, f);
+    RecOf(self)->inRp = true;
+    ++g_rpSeen;
+    if (ScopeIn(self) != -1) ++g_rpInScope;
+}
+using PFN_ClEndRp = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList4*);
+static void STDMETHODCALLTYPE Hook_ClEndRp(ID3D12GraphicsCommandList4* self) {
+    PFN_ClEndRp o = (PFN_ClEndRp)g_mClEndRp.Find(self);
+    if (!o) return;
+    o(self);
+    RecOf(self)->inRp = false;
+}
+// The render-pass slots exist only if the object is an ID3D12GraphicsCommandList4 (same pointer:
+// the interfaces derive from one another, so they share one vtable).
+static bool HasList4(ID3D12GraphicsCommandList* cl) {
+    ID3D12GraphicsCommandList4* p = nullptr;
+    if (FAILED(cl->QueryInterface(IID_PPV_ARGS(&p))) || !p) return false;
+    bool same = (void*)p == (void*)cl;
+    p->Release();
+    return same;
 }
 
 using PFN_ClTopo = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, D3D12_PRIMITIVE_TOPOLOGY);
@@ -1566,6 +1684,10 @@ using PFN_ClClose = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*);
 static HRESULT STDMETHODCALLTYPE Hook_ClClose(ID3D12GraphicsCommandList* self) {
     PFN_ClClose o = (PFN_ClClose)g_mClClose.Find(self);
     if (!o) return E_FAIL;
+    if (g_inj.mask & kInjClose) {
+        int scope = ScopeIn(self);
+        if (scope != -1) InjectBarrier(self, scope);
+    }
     HRESULT hr = o(self);
     if (SUCCEEDED(hr)) {
         ClRec* r = RecOf(self);
@@ -1591,7 +1713,8 @@ static HRESULT STDMETHODCALLTYPE Hook_ClReset(ID3D12GraphicsCommandList* self, I
         for (auto& v : r->vb) v = {};
         r->topo = 0;
         r->events.clear();
-        r->inPass = 0;
+        r->inScope = 0;
+        r->inRp = false;
         MarkPipeline(self, pso);
     }
     return hr;
@@ -1604,49 +1727,79 @@ static HRESULT STDMETHODCALLTYPE Hook_ClReset(ID3D12GraphicsCommandList* self, I
 static void HookCopiedVtable(ID3D12GraphicsCommandList* cl) {
     void** vt = *(void***)cl;
     if (vt[kCl_DrawInstanced] == (void*)Hook_ClDraw) return;   // the class vtable, or a copy done already
-    PatchCopy(vt, kCl_Reset, (void*)Hook_ClReset, g_mClReset);
-    PatchCopy(vt, kCl_SetPipelineState, (void*)Hook_ClSetPSO, g_mClSetPSO);
-    PatchCopy(vt, kCl_SetMarker, (void*)Hook_ClSetMarker, g_mClSetMarker);
-    PatchCopy(vt, kCl_Close, (void*)Hook_ClClose, g_mClClose);
-    PatchCopy(vt, kCl_DrawIndexedInstanced, (void*)Hook_ClDrawIndexed, g_mClDrawIndexed);
-    PatchCopy(vt, kCl_IASetPrimitiveTopology, (void*)Hook_ClTopo, g_mClTopo);
-    PatchCopy(vt, kCl_IASetIndexBuffer, (void*)Hook_ClIB, g_mClIB);
-    PatchCopy(vt, kCl_IASetVertexBuffers, (void*)Hook_ClVB, g_mClVB);
-    PatchCopy(vt, kCl_BeginEvent, (void*)Hook_ClBeginEvent, g_mClBeginEvent);
-    if (g_cfg.globalBarriers) {
-        PatchCopy(vt, kCl_EndEvent, (void*)Hook_ClEndEvent, g_mClEndEvent);
-        PatchCopy(vt, kCl_Dispatch, (void*)Hook_ClDispatch, g_mClDispatch);
+    int type = (int)cl->GetType();
+    PatchCopy(vt, kCl_Reset, (void*)Hook_ClReset, g_mClReset, type);
+    PatchCopy(vt, kCl_SetPipelineState, (void*)Hook_ClSetPSO, g_mClSetPSO, type);
+    PatchCopy(vt, kCl_SetMarker, (void*)Hook_ClSetMarker, g_mClSetMarker, type);
+    PatchCopy(vt, kCl_Close, (void*)Hook_ClClose, g_mClClose, type);
+    PatchCopy(vt, kCl_DrawIndexedInstanced, (void*)Hook_ClDrawIndexed, g_mClDrawIndexed, type);
+    PatchCopy(vt, kCl_IASetPrimitiveTopology, (void*)Hook_ClTopo, g_mClTopo, type);
+    PatchCopy(vt, kCl_IASetIndexBuffer, (void*)Hook_ClIB, g_mClIB, type);
+    PatchCopy(vt, kCl_IASetVertexBuffers, (void*)Hook_ClVB, g_mClVB, type);
+    PatchCopy(vt, kCl_BeginEvent, (void*)Hook_ClBeginEvent, g_mClBeginEvent, type);
+    if (g_inj.mask) {
+        PatchCopy(vt, kCl_EndEvent, (void*)Hook_ClEndEvent, g_mClEndEvent, type);
+        PatchCopy(vt, kCl_Dispatch, (void*)Hook_ClDispatch, g_mClDispatch, type);
+        PatchCopy(vt, kCl_ExecuteIndirect, (void*)Hook_ClEI, g_mClEI, type);
+        if (HasList4(cl)) {
+            PatchCopy(vt, kCl_BeginRenderPass, (void*)Hook_ClBeginRp, g_mClBeginRp, type);
+            PatchCopy(vt, kCl_EndRenderPass, (void*)Hook_ClEndRp, g_mClEndRp, type);
+        }
     }
-    PatchCopy(vt, kCl_DrawInstanced, (void*)Hook_ClDraw, g_mClDraw);
+    PatchCopy(vt, kCl_DrawInstanced, (void*)Hook_ClDraw, g_mClDraw, type);
     static std::atomic<long long> copies{0};
     long long k = ++copies;
     if (k == 1 || k % 1000 == 0) Log("HookCopiedVtable: %lld copies hooked, %d distinct (last %p)", k, g_mClDraw.n.load() - 1, (void*)vt);
 }
 
-static void InstallCommandListHooks(ID3D12Device* dev) {
+// Hooks the class vtable of one command-list type, from a list of our own.
+static bool HookListClass(ID3D12Device* dev, D3D12_COMMAND_LIST_TYPE t) {
     ComPtr<ID3D12CommandAllocator> a;
     ComPtr<ID3D12GraphicsCommandList> cl;
-    if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a))) ||
-        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a.Get(), nullptr, IID_PPV_ARGS(&cl)))) {
-        Log("DRED: could not create a command list; no pipeline markers");
-        return;
+    if (FAILED(dev->CreateCommandAllocator(t, IID_PPV_ARGS(&a))) ||
+        FAILED(dev->CreateCommandList(0, t, a.Get(), nullptr, IID_PPV_ARGS(&cl)))) {
+        Log("could not create a command list of type %d: its class is not hooked", (int)t);
+        return false;
     }
     void** vt = *(void***)cl.Get();
-    Patch(vt, kCl_Reset, (void*)Hook_ClReset, g_mClReset);
-    Patch(vt, kCl_SetPipelineState, (void*)Hook_ClSetPSO, g_mClSetPSO);
-    Patch(vt, kCl_SetMarker, (void*)Hook_ClSetMarker, g_mClSetMarker);
-    Patch(vt, kCl_Close, (void*)Hook_ClClose, g_mClClose);
-    Patch(vt, kCl_DrawInstanced, (void*)Hook_ClDraw, g_mClDraw);
-    Patch(vt, kCl_DrawIndexedInstanced, (void*)Hook_ClDrawIndexed, g_mClDrawIndexed);
-    Patch(vt, kCl_IASetPrimitiveTopology, (void*)Hook_ClTopo, g_mClTopo);
-    Patch(vt, kCl_IASetIndexBuffer, (void*)Hook_ClIB, g_mClIB);
-    Patch(vt, kCl_IASetVertexBuffers, (void*)Hook_ClVB, g_mClVB);
-    Patch(vt, kCl_BeginEvent, (void*)Hook_ClBeginEvent, g_mClBeginEvent);
-    if (g_cfg.globalBarriers) {
-        Patch(vt, kCl_EndEvent, (void*)Hook_ClEndEvent, g_mClEndEvent);
-        Patch(vt, kCl_Dispatch, (void*)Hook_ClDispatch, g_mClDispatch);
+    int type = (int)t;
+    Log("command-list type %d: class vtable %p", type, (void*)vt);
+    Patch(vt, kCl_Reset, (void*)Hook_ClReset, g_mClReset, type);
+    Patch(vt, kCl_SetPipelineState, (void*)Hook_ClSetPSO, g_mClSetPSO, type);
+    Patch(vt, kCl_SetMarker, (void*)Hook_ClSetMarker, g_mClSetMarker, type);
+    Patch(vt, kCl_Close, (void*)Hook_ClClose, g_mClClose, type);
+    Patch(vt, kCl_DrawInstanced, (void*)Hook_ClDraw, g_mClDraw, type);
+    Patch(vt, kCl_DrawIndexedInstanced, (void*)Hook_ClDrawIndexed, g_mClDrawIndexed, type);
+    Patch(vt, kCl_IASetPrimitiveTopology, (void*)Hook_ClTopo, g_mClTopo, type);
+    Patch(vt, kCl_IASetIndexBuffer, (void*)Hook_ClIB, g_mClIB, type);
+    Patch(vt, kCl_IASetVertexBuffers, (void*)Hook_ClVB, g_mClVB, type);
+    Patch(vt, kCl_BeginEvent, (void*)Hook_ClBeginEvent, g_mClBeginEvent, type);
+    if (g_inj.mask) {
+        Patch(vt, kCl_EndEvent, (void*)Hook_ClEndEvent, g_mClEndEvent, type);
+        Patch(vt, kCl_Dispatch, (void*)Hook_ClDispatch, g_mClDispatch, type);
+        Patch(vt, kCl_ExecuteIndirect, (void*)Hook_ClEI, g_mClEI, type);
+        if (HasList4(cl.Get())) {
+            Patch(vt, kCl_BeginRenderPass, (void*)Hook_ClBeginRp, g_mClBeginRp, type);
+            Patch(vt, kCl_EndRenderPass, (void*)Hook_ClEndRp, g_mClEndRp, type);
+        } else {
+            Log("Inject: command lists of type %d have no ID3D12GraphicsCommandList4: render passes not tracked", type);
+        }
     }
     cl->Close();
+    return true;
+}
+
+// Direct and compute lists: copy lists take no barrier and record no draw.
+static void InstallCommandListHooks(ID3D12Device* dev) {
+    if (!HookListClass(dev, D3D12_COMMAND_LIST_TYPE_DIRECT)) return;
+    HookListClass(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    if (g_inj.mask) {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS12 o12 = {};
+        g_enhOk = SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &o12, sizeof o12)) &&
+                  o12.EnhancedBarriersSupported;
+        if (g_inj.mode & 2)
+            Log("Inject: enhanced barriers %s", g_enhOk ? "supported" : "NOT supported: legacy UAV barriers used instead");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2471,7 +2624,7 @@ static void InstallDeviceHooks(IUnknown* unk) {
     }
     // The exact pointer the game receives (base slot only; its version is unknown).
     PatchDeviceVtable(*(void***)unk, 0);
-    if (g_cfg.dred || g_cfg.globalBarriers) InstallCommandListHooks(dev);
+    if (g_cfg.dred || g_inj.mask) InstallCommandListHooks(dev);
     if (g_cfg.dred || g_cfg.syncTiles || g_cfg.serializeQueues) InstallQueueHooks(dev);
     Log("device hooks installed (device %p)", (void*)dev);
     dev->Release();
@@ -2912,16 +3065,13 @@ static BOOL CALLBACK InitFn(PINIT_ONCE, PVOID, PVOID*) {
     wchar_t hideList[256] = L"";
     GetPrivateProfileStringW(L"Settings", L"HideCaps", L"", hideList, 256, g_iniPath);
     g_cfg.hideCaps = ParseHideCaps(hideList);
-    g_cfg.globalBarriers = GetPrivateProfileIntW(L"Settings", L"GlobalBarriers", g_cfg.globalBarriers, g_iniPath);
-    wchar_t passList[512];
-    GetPrivateProfileStringW(L"Settings", L"BarrierPasses",
-                             L"ProceduralUseZPrepass,RenderModelInstances,Model Instances,Cubemap Terrain", passList, 512,
-                             g_iniPath);
-    ParseBarrierPasses(passList);
-    wchar_t kindList[128];
-    GetPrivateProfileStringW(L"Settings", L"BarrierKinds", L"uav,aliasing", kindList, 128, g_iniPath);
-    _wcslwr_s(kindList);
-    g_barrierKinds = (wcsstr(kindList, L"uav") ? kBarrierUav : 0) | (wcsstr(kindList, L"aliasing") ? kBarrierAliasing : 0);
+    g_inj.mask = GetPrivateProfileIntW(L"Flight", L"InjectBarriers", 0, g_iniPath) & 31;
+    g_inj.mode = GetPrivateProfileIntW(L"Flight", L"InjectMode", 1, g_iniPath) & 3;
+    if (!g_inj.mode) g_inj.mode = 1;
+    wchar_t scopeList[512];
+    GetPrivateProfileStringW(L"Flight", L"InjectScopes", L"", scopeList, 512, g_iniPath);
+    ParseScopes(scopeList);
+    bool oldBarrierKeys = GetPrivateProfileIntW(L"Settings", L"GlobalBarriers", -1, g_iniPath) != -1;
     std::fill(std::begin(g_capSupported), std::end(g_capSupported), -1);
     if (g_cfg.audit) {
         swprintf(g_auditPath, MAX_PATH, L"%lsd3d12_proxy_audit.txt", dir);
@@ -2937,14 +3087,14 @@ static BOOL CALLBACK InitFn(PINIT_ONCE, PVOID, PVOID*) {
     ResolveFwd();
     HMODULE real = g_realMod;
     if (real) g_realCreateDevice = (PFN_CreateDevice)GetProcAddress(real, "D3D12CreateDevice");
-    Log("d3d12_proxy init: real d3d12 %p, installHooks=%d dump=%d replace=%d autoPatch=%d cachePatches=%d hookLibraries=%d hookStreams=%d allowUnsigned=%d audit=%d dred=%d syncTiles=%d serializeQueues=%d hideCaps=0x%x globalBarriers=%d",
+    Log("d3d12_proxy init: real d3d12 %p, installHooks=%d dump=%d replace=%d autoPatch=%d cachePatches=%d hookLibraries=%d hookStreams=%d allowUnsigned=%d audit=%d dred=%d syncTiles=%d serializeQueues=%d hideCaps=0x%x injectBarriers=%d injectMode=%d",
         (void*)real, g_cfg.installHooks, g_cfg.dump, g_cfg.replace, g_cfg.autoPatch, g_cfg.cachePatches,
         g_cfg.hookLibraries, g_cfg.hookStreams, g_cfg.allowUnsigned, g_cfg.audit, g_cfg.dred, g_cfg.syncTiles,
-        g_cfg.serializeQueues, g_cfg.hideCaps, g_cfg.globalBarriers);
+        g_cfg.serializeQueues, g_cfg.hideCaps, g_inj.mask, g_inj.mode);
     if (!g_dumpHashes.empty()) Log("DumpShaders: watching %zu shader hash(es)", g_dumpHashes.size());
-    if (g_cfg.globalBarriers == 3) Log("BarrierPasses: %ls", passList);
-    if (g_cfg.globalBarriers) Log("BarrierKinds: %s%s", g_barrierKinds & kBarrierUav ? "uav " : "",
-                                  g_barrierKinds & kBarrierAliasing ? "aliasing" : "");
+    if (g_inj.mask) Log("InjectScopes: %ls", g_scopes.empty() ? L"(everywhere)" : scopeList);
+    if (oldBarrierKeys)
+        Log("GlobalBarriers, BarrierPasses and BarrierKinds are no longer read: use InjectBarriers, InjectScopes and InjectMode in [Flight]");
     if (g_cfg.dred) EnableDred(real);
     if (g_cfg.allowUnsigned && real) {
         PFN_EnableExperimental f = (PFN_EnableExperimental)GetProcAddress(real, "D3D12EnableExperimentalFeatures");

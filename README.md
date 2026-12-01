@@ -28,19 +28,23 @@ The included `d3d12_proxy.ini` is ready to use. Most players do not need to chan
 
 ### Crash workaround (experimental)
 
-On a GTX 1080 with driver 582.78, the game hangs the GPU on an ordinary draw, most often in the `ProceduralUseZPrepass` pass, then `RenderModelInstances`. Making the GPU finish its work and flush its caches after each draw of these passes is being tested: with `ProceduralUseZPrepass` alone, the game ran 77 minutes, then hung in `RenderModelInstances`, which was not covered. It is a test result on one machine, not an understood fix. The included settings are:
+On a GTX 1080 with driver 582.78, the game hangs the GPU on an ordinary draw, most often in the `ProceduralUseZPrepass` pass, then `RenderModelInstances`. Making the GPU finish its work and flush its caches after each draw of these passes is being tested: with `ProceduralUseZPrepass` alone, the game ran 77 minutes, then hung in `RenderModelInstances`, which was not covered. It is a test result on one machine, not an understood fix. The settings use the names of the author's `crash-fix-test` branch, in the `[Flight]` section. The included settings are:
 
 ```ini
-GlobalBarriers=3
-BarrierPasses=ProceduralUseZPrepass,RenderModelInstances
-BarrierKinds=uav
+[Flight]
+InjectBarriers=7
+InjectScopes=ProceduralUseZPrepass,RenderModelInstances
+InjectMode=1
 ```
 
-With these settings, the same machine had no crash from November 28 until game update 6.498 on December 1. That update made the proxy add no barrier at all, until it was fixed the same day; check that `d3d12_proxy.log` shows `GlobalBarriers: … barriers added` once you are racing.
+- `InjectBarriers` is where barriers go (add the values): 1 after `Dispatch`, 2 after `ExecuteIndirect`, 4 after draws, 8 at the start and end of each scope, 16 before `Close`. 0 turns the workaround off. Unlike the author's branch, 1, 2 and 4 put the barrier after the operation, which is what was tested.
+- `InjectScopes` limits barriers to the game's passes (PIX events) whose name contains one of these texts; empty means everywhere. Add `:N` after a name to put a barrier after every N-th operation of that pass instead of after each one, for example `RenderModelInstances:2`. The count carries over from one command list to the next, so short lists still get barriers. `:N` is untested against the crash so far.
+- `InjectMode` is the barrier: 1 a UAV barrier on every resource, 2 an enhanced global barrier, 3 both. Without enhanced barrier support, 2 falls back to 1.
+- No barrier is put inside a render pass, where D3D12 does not allow one; the log counts the ones skipped.
 
-To lower the cost in a pass, add `:N` after its name to put a barrier after every N-th draw of that pass instead of after each one, for example `RenderModelInstances:2`. The count carries over from one command list to the next, so short lists still get barriers. This is untested against the crash so far.
+With these settings (then named `GlobalBarriers=3`, without `ExecuteIndirect`), the same machine had no crash from November 28 until game update 6.498 on December 1. That update made the proxy add no barrier at all, until it was fixed the same day; check that `d3d12_proxy.log` shows `Inject: … barriers added` once you are racing. The log also counts the `ExecuteIndirect` calls and render passes met in the scopes.
 
-If the game stutters too much, or if you do not have crashes, set `GlobalBarriers=0`.
+The old `GlobalBarriers`, `BarrierPasses` and `BarrierKinds` settings are no longer read. If the game stutters too much, or if you do not have crashes, set `InjectBarriers=0`.
 
 ### Diagnostic tools
 
