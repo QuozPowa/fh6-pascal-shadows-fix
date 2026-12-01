@@ -1234,16 +1234,27 @@ static void GlobalBarrier(ID3D12GraphicsCommandList* cl, int pass = -1) {
     }
 }
 
-// BarrierPasses=<name>,<name>: the passes GlobalBarriers=3 applies to. A pass matches when the name
-// of one of the game's open events contains one of these names.
+// BarrierPasses=<name>,<name>:<n>: the passes GlobalBarriers=3 applies to. A pass matches when the
+// name of one of the game's open events contains one of these names. An optional :<n> after a name
+// puts a barrier after every n-th draw or dispatch of that pass instead of after each one; the count
+// goes on from one recording of a command list to the next, so short passes still get barriers.
 static std::vector<std::wstring> g_barrierPasses;   // filled at init, read-only afterwards
+static int g_barrierEvery[kMaxBarrierPasses];        // per name: a barrier every n draws (1 = each)
 static void ParseBarrierPasses(const wchar_t* s) {
     std::wstring cur;
     for (const wchar_t* c = s;; c++) {
         if (*c && *c != L',') { cur += *c; continue; }
+        int every = 1;
+        size_t colon = cur.rfind(L':');
+        if (colon != std::wstring::npos) {
+            every = std::max(1, _wtoi(cur.c_str() + colon + 1));
+            cur.resize(colon);
+        }
         size_t a = cur.find_first_not_of(L' '), b = cur.find_last_not_of(L' ');
-        if (a != std::wstring::npos && g_barrierPasses.size() < kMaxBarrierPasses)
+        if (a != std::wstring::npos && g_barrierPasses.size() < kMaxBarrierPasses) {
+            g_barrierEvery[g_barrierPasses.size()] = every;
             g_barrierPasses.push_back(cur.substr(a, b - a + 1));
+        }
         cur.clear();
         if (!*c) break;
     }
@@ -1279,7 +1290,8 @@ static void LogPassBarriers() {
     std::string s;
     for (size_t i = 0; i < g_barrierPasses.size(); i++) {
         char b[200];
-        snprintf(b, sizeof b, "%s%ls %lld", i ? ", " : "", g_barrierPasses[i].c_str(), g_passBarriers[i].load());
+        snprintf(b, sizeof b, "%s%ls (every %d) %lld", i ? ", " : "", g_barrierPasses[i].c_str(), g_barrierEvery[i],
+                 g_passBarriers[i].load());
         s += b;
     }
     Log("BarrierPasses: barriers per pass: %s", s.c_str());
@@ -1351,6 +1363,7 @@ struct ClRec {
     std::vector<DrawRec> closed[kKeptRecordings];  // the last closed ones, newest first
     std::vector<int8_t> events;                    // GlobalBarriers=3: the game's open events, BarrierPasses index or -1
     int inPass = 0;                                // how many of them are in BarrierPasses
+    int sinceBarrier[kMaxBarrierPasses] = {};      // draws since the last barrier, per BarrierPasses name; kept across Reset
 };
 static SRWLOCK g_clLock = SRWLOCK_INIT;
 static std::unordered_map<const void*, ClRec*> g_clRecs;   // never freed: command lists are few and long-lived
@@ -1399,7 +1412,11 @@ static void BarrierAfterDraw(ID3D12GraphicsCommandList* cl) {
     if (g_cfg.globalBarriers == 1) GlobalBarrier(cl);
     else if (g_cfg.globalBarriers == 3) {
         int pass = BarrierPassIn(cl);
-        if (pass >= 0) GlobalBarrier(cl, pass);
+        if (pass < 0) return;
+        int& since = RecOf(cl)->sinceBarrier[pass];
+        if (++since < g_barrierEvery[pass]) return;
+        since = 0;
+        GlobalBarrier(cl, pass);
     }
 }
 

@@ -11,6 +11,7 @@ Changes in this fork since [Juranec/fh6-pascal-shadows-fix](https://github.com/J
 - `Dred=1`: crash report in `d3d12_proxy.log` when the GPU is lost, from Device Removed Extended Data (DRED): reason, unfinished GPU operations and game markers, bound pipeline and shader hashes, nearby draws and their buffers, page fault address, submissions, fence signals and waits, tile mappings.
 - `DumpShaders=`: saves the shaders with the listed hashes to `d3d12_proxy_dump`, whatever `Dump` and `Dred` are set to.
 - Experiments used to rule out causes: `SyncTiles`, `SerializeQueues`, `HideCaps`.
+- `BarrierPasses=<name>:N`: a barrier after every N-th draw or dispatch of that pass instead of after each one. The count carries over from one recording of a command list to the next. The log shows each pass's interval.
 
 ### Changed
 

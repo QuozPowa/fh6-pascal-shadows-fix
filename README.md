@@ -36,6 +36,10 @@ BarrierPasses=ProceduralUseZPrepass,RenderModelInstances
 BarrierKinds=uav
 ```
 
+With these settings, the same machine has had no crash since November 28.
+
+To lower the cost in a pass, add `:N` after its name to put a barrier after every N-th draw of that pass instead of after each one, for example `RenderModelInstances:2`. The count carries over from one command list to the next, so short lists still get barriers. This is untested against the crash so far.
+
 If the game stutters too much, or if you do not have crashes, set `GlobalBarriers=0`.
 
 ### Diagnostic tools
